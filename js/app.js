@@ -91,7 +91,7 @@ async function loadWallet() {
   }
 }
 
-async function saveWallet(w, isNew) {
+async function saveWallet(w, isNew, before) {
   w.updatedAt = Date.now();
   if (FB_READY && fb) {
     const { collection, doc, setDoc, addDoc } = fb.fsMod;
@@ -109,7 +109,7 @@ async function saveWallet(w, isNew) {
     const rows = walletStore.read().filter(r => r.id !== w.id);
     rows.push(w); walletStore.write(rows);
   }
-  await audit(isNew ? 'إضافة' : 'تعديل', `محفظة ${w.kind === 'in' ? 'داخل' : 'خارج'} — ${fmt(w.amount)} — ${w.date}`);
+  await audit(isNew ? 'إضافة' : 'تعديل', `محفظة ${w.kind === 'in' ? 'داخل' : 'خارج'} — ${fmt(w.amount)} — ${w.date}`, { kind: 'wallet', before: before ? snapW(before) : null, after: snapW(w) });
   await loadWallet();
 }
 
@@ -120,7 +120,7 @@ async function removeWallet(w) {
   } else {
     walletStore.write(walletStore.read().filter(r => r.id !== w.id));
   }
-  await audit('حذف', `محفظة ${w.kind === 'in' ? 'داخل' : 'خارج'} — ${fmt(w.amount)} — ${w.date}`);
+  await audit('حذف', `محفظة ${w.kind === 'in' ? 'داخل' : 'خارج'} — ${fmt(w.amount)} — ${w.date}`, { kind: 'wallet', before: snapW(w), after: null });
   await loadWallet();
 }
 
@@ -136,7 +136,7 @@ async function loadMovements() {
   state.loaded = true;
 }
 
-async function saveMovement(m, isNew) {
+async function saveMovement(m, isNew, before) {
   m.updatedAt = Date.now();
   if (FB_READY && fb) {
     const { collection, doc, setDoc, addDoc } = fb.fsMod;
@@ -154,7 +154,7 @@ async function saveMovement(m, isNew) {
     const rows = localStore.read().filter(r => r.id !== m.id);
     rows.push(m); localStore.write(rows);
   }
-  await audit(isNew ? 'إضافة' : 'تعديل', `${m.label || TYPES[m.type]?.label} — ${fmt(m.amount)} — ${m.date}`);
+  await audit(isNew ? 'إضافة' : 'تعديل', `${m.label || TYPES[m.type]?.label} — ${fmt(m.amount)} — ${m.date}`, { kind: 'movement', before: before ? snap(before) : null, after: snap(m) });
   await loadMovements();
 }
 
@@ -165,12 +165,17 @@ async function removeMovement(m) {
   } else {
     localStore.write(localStore.read().filter(r => r.id !== m.id));
   }
-  await audit('حذف', `${m.label || TYPES[m.type]?.label} — ${fmt(m.amount)} — ${m.date}`);
+  await audit('حذف', `${m.label || TYPES[m.type]?.label} — ${fmt(m.amount)} — ${m.date}`, { kind: 'movement', before: snap(m), after: null });
   await loadMovements();
 }
 
-async function audit(action, summary) {
+/* لقطات القيم القديمة/الجديدة لسجل التغييرات (حقول بسيطة فقط) */
+const snap = m => ({ date: m.date, type: m.type, amount: m.amount, note: m.note || '', bearer: m.bearer || null, person: m.person || null,
+  dAhmed: m.dAhmed || 0, dSameh: m.dSameh || 0, dRent: m.dRent || 0, dPriv: m.dPriv || 0 });
+const snapW = w => ({ date: w.date, kind: w.kind, amount: w.amount, note: w.note || '' });
+async function audit(action, summary, detail) {
   const entry = { ts: Date.now(), by: state.user?.email || 'محلي', action, summary };
+  if (detail) { entry.kind = detail.kind; entry.before = detail.before || null; entry.after = detail.after || null; }
   if (FB_READY && fb) {
     try {
       const { collection, addDoc } = fb.fsMod;
@@ -182,10 +187,10 @@ async function audit(action, summary) {
   }
 }
 
-async function loadAudit() {
+async function loadAudit(max = 200) {
   if (FB_READY && fb) {
     const { collection, getDocs, query, orderBy, limit } = fb.fsMod;
-    const snap = await getDocs(query(collection(fb.db, 'audit'), orderBy('ts', 'desc'), limit(200)));
+    const snap = await getDocs(query(collection(fb.db, 'audit'), orderBy('ts', 'desc'), limit(max)));
     return snap.docs.map(d => d.data());
   }
   return JSON.parse(localStorage.getItem('daftar_audit') || '[]').sort((a,b) => b.ts - a.ts);
@@ -301,6 +306,7 @@ async function showApp(user) {
   await loadMovements();
   try { await loadWallet(); } catch (e) { state.wallet = []; }
   route();
+  setTimeout(maybeAutoBackup, 2500);
 }
 
 function initAuth() {
@@ -334,12 +340,12 @@ function initAuth() {
 
 /* ---------- router ---------- */
 const ROUTES = { '': 'home', '/': 'home', '/movements': 'movements', '/statement': 'statement',
-  '/reports': 'reports', '/capital': 'capital', '/wallet': 'wallet', '/audit': 'audit', '/admin': 'admin' };
+  '/reports': 'reports', '/capital': 'capital', '/wallet': 'wallet', '/sameh': 'sameh', '/audit': 'audit', '/admin': 'admin' };
 function route() {
   const page = ROUTES[location.hash.replace('#', '')] ?? 'home';
   $$('#side-nav a, #bottom-nav a').forEach(a => a.classList.toggle('active', a.dataset.page === page));
   ({ home: renderHome, movements: renderMovements, statement: renderStatement,
-     reports: renderReports, capital: renderCapital, wallet: renderWallet, audit: renderAudit, admin: renderAdmin })[page]();
+     reports: renderReports, capital: renderCapital, wallet: renderWallet, sameh: renderSameh, audit: renderAudit, admin: renderAdmin })[page]();
   $('#page').scrollTop = 0; window.scrollTo(0, 0);
 }
 window.addEventListener('hashchange', route);
@@ -587,6 +593,30 @@ function renderCapital() {
 }
 
 /* ---------- audit page ---------- */
+const FIELD_LBL = { date: 'التاريخ', type: 'النوع', kind: 'الاتجاه', amount: 'المبلغ', note: 'الملاحظة', bearer: 'المتحمل', person: 'الشخص',
+  dAhmed: 'أحمد', dSameh: 'سامح', dRent: 'الإيجار', dPriv: 'الخاص بسامح' };
+function fieldVal(k, v) {
+  if (v == null || v === '') return '—';
+  if (k === 'type') return TYPES[v]?.label || v;
+  if (k === 'kind') return v === 'in' ? 'داخل' : v === 'out' ? 'خارج' : v;
+  if (k === 'bearer') return BEARER_LABEL[v] || v;
+  if (k === 'person') return v === 'ahmed' ? 'أحمد' : v === 'sameh' ? 'سامح' : v;
+  if (typeof v === 'number') return fmt(v);
+  return v;
+}
+function auditDetail(r) {
+  if (!r.before && !r.after) return '';
+  const keys = Object.keys(FIELD_LBL);
+  const row = (k, a, b) => `<div class="chg"><i>${FIELD_LBL[k]}</i> <s>${esc(String(fieldVal(k, a)))}</s> ← <b>${esc(String(fieldVal(k, b)))}</b></div>`;
+  let body = '';
+  if (r.before && r.after) {
+    body = keys.filter(k => (r.before[k] ?? null) !== (r.after[k] ?? null) && !((r.before[k] ?? '') === '' && (r.after[k] ?? '') === '')).map(k => row(k, r.before[k], r.after[k])).join('') || '<div class="chg">لا تغيير في القيم</div>';
+  } else {
+    const o = r.after || r.before;
+    body = keys.filter(k => o[k] !== undefined && o[k] !== null && o[k] !== '' && !(typeof o[k] === 'number' && o[k] === 0 && k.startsWith('d'))).map(k => `<div class="chg"><i>${FIELD_LBL[k]}</i> ${esc(String(fieldVal(k, o[k])))}</div>`).join('');
+  }
+  return `<details class="chg-box"><summary>${r.before && r.after ? 'القيم القديمة والجديدة' : r.after ? 'بيانات الحركة' : 'بيانات الحركة المحذوفة'}</summary>${body}</details>`;
+}
 async function renderAudit() {
   $('#page').innerHTML = `<div class="page-head"><div><h1>سجل التدقيق</h1><div class="sub">كل إضافة وتعديل وحذف على الدفتر</div></div></div>
     <div class="section card" id="audit-list"><div class="empty">جاري التحميل…</div></div>`;
@@ -597,7 +627,7 @@ async function renderAudit() {
     (rows.map(r => `<div class="audit-item">
       <span class="ic dot ${icon[r.action] || 'blue'}"><svg><use href="#${glyph[r.action] || 'i-clock'}"/></svg></span>
       <div class="tx"><b>${r.action}: ${esc(r.summary)}</b>
-      <span>${new Date(r.ts).toLocaleString('ar-EG-u-nu-latn')} — ${esc(r.by)}</span></div></div>`).join('')
+      <span>${new Date(r.ts).toLocaleString('ar-EG-u-nu-latn')} — ${esc(r.by)}</span>${auditDetail(r)}</div></div>`).join('')
     || '<div class="empty">لا يوجد سجل بعد</div>');
 }
 
@@ -621,8 +651,10 @@ function renderAdmin() {
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <button class="btn btn-ghost" data-act="export-xlsx"><svg><use href="#i-backup"/></svg>نسخة Excel</button>
         <button class="btn btn-ghost" data-act="backup-json"><svg><use href="#i-backup"/></svg>نسخة JSON احتياطية</button>
+        <button class="btn btn-ghost" data-act="toggle-autobackup">النسخة الأسبوعية التلقائية: ${localStorage.getItem('daftar_auto_backup') === 'off' ? 'متوقفة' : 'شغالة'}</button>
         <label class="btn btn-ghost" style="cursor:pointer">استعادة من ملف<input type="file" id="restore-file" accept=".json" hidden></label>
       </div>
+      <div class="sub" style="margin-top:8px">آخر نسخة على هذا الجهاز: ${(()=>{const t=Number(localStorage.getItem('daftar_last_backup')||0);return t?new Date(t).toLocaleDateString('ar-EG-u-nu-latn'):'لم تُسجَّل بعد'})()}. النسخة التلقائية تنزل لما تفتح الموقع بعد مرور 7 أيام.</div>
     </div>
     <div class="section card">
       <h2>ملخص الأرصدة الحالية</h2>
@@ -640,6 +672,40 @@ function renderAdmin() {
     </div>` : ''}`;
   const rf = $('#restore-file');
   if (rf) rf.onchange = restoreJSON;
+}
+
+/* ---------- تفسير رصيد سامح ---------- */
+function renderSameh() {
+  const rows = state.movements.filter(m => (m.dSameh || 0) !== 0);
+  let run = 0;
+  const lines = rows.map(m => { const d = m.dSameh || 0; run += d; return { m, d, run }; });
+  const grp = { 'حصته من التحويلات': [], 'السحوبات': [], 'حصته من المصروفات': [], 'حركات أخرى': [] };
+  for (const l of lines) {
+    const t = l.m.type;
+    (t === 'transfer' ? grp['حصته من التحويلات'] : t === 'withdraw_sameh' ? grp['السحوبات'] : t === 'expense' ? grp['حصته من المصروفات'] : grp['حركات أخرى']).push(l);
+  }
+  const sum = a => a.reduce((s, l) => s + l.d, 0);
+  const total = sum(lines), b = balances().sameh;
+  const sT = sum(grp['حصته من التحويلات']), sW = sum(grp['السحوبات']), sE = sum(grp['حصته من المصروفات']), sO = sum(grp['حركات أخرى']);
+  const col = v => v < 0 ? 'style="color:var(--red)"' : v > 0 ? 'style="color:var(--green)"' : '';
+  const sec = (name, arr) => arr.length ? `<div class="section card"><div class="section-head"><h2>${name}</h2><b ${col(sum(arr))}>${fmt(sum(arr))} جنيه</b></div>
+    <div class="sub">${arr.length} حركة</div>
+    <div class="tbl-wrap"><table><thead><tr><th>التاريخ</th><th>البيان</th><th>المبلغ الكلي</th><th>أثره على سامح</th></tr></thead><tbody>${arr.map(l => `<tr>
+      <td class="muted" style="white-space:nowrap">${fmtDate(l.m.date)}</td><td>${esc(l.m.note) || esc(l.m.label || TYPES[l.m.type]?.label)}${l.m.type === 'expense' ? ` <span class="badge">${BEARER_LABEL[l.m.bearer] || ''}</span>` : ''}</td>
+      <td class="num">${fmt(l.m.amount)}</td><td class="num" ${col(l.d)}>${fmt(l.d)}</td></tr>`).join('')}</tbody></table></div></div>` : '';
+  $('#page').innerHTML = `
+    <div class="page-head"><div><h1>تفسير رصيد سامح</h1><div class="sub">كل حركة أثّرت على رصيده، مجمّعة، والمجموع يطابق الرصيد الظاهر في الرئيسية</div></div></div>
+    <div class="section card">
+      <h2>المعادلة</h2>
+      <div class="cap-row"><span>حصته من التحويلات (+)</span><b ${col(sT)}>${fmt(sT)}</b></div>
+      <div class="cap-row"><span>السحوبات (−)</span><b ${col(sW)}>${fmt(sW)}</b></div>
+      <div class="cap-row"><span>حصته من المصروفات (−)</span><b ${col(sE)}>${fmt(sE)}</b></div>
+      ${sO ? `<div class="cap-row"><span>حركات أخرى</span><b ${col(sO)}>${fmt(sO)}</b></div>` : ''}
+      <div class="cap-row"><span><b>الرصيد</b></span><b ${col(total)}>${fmt(total)} جنيه</b></div>
+      <div class="rowline ${Math.abs(total - b) < 0.005 ? 'ok' : 'bad'}"><span>${Math.abs(total - b) < 0.005 ? '✓ المجموع مطابق لرصيد سامح في الدفتر' : 'تنبيه: المجموع لا يطابق الرصيد'}</span><b>${fmt(b)}</b></div>
+      <div class="sub" style="margin-top:8px">الفرق بين الرصيد والسحوبات = حصته من التحويلات − حصته من المصروفات = ${fmt(sT + sE)}</div>
+    </div>
+    ${sec('حصته من التحويلات', grp['حصته من التحويلات'])}${sec('السحوبات', grp['السحوبات'])}${sec('حصته من المصروفات', grp['حصته من المصروفات'])}${sec('حركات أخرى', grp['حركات أخرى'])}`;
 }
 
 /* ---------- wallet (المحفظة) ---------- */
@@ -713,8 +779,9 @@ function openWalletModal(kind, existing) {
     const amount = Number($('#f-wamount').value);
     if (!amount || amount <= 0) { toast('أدخل مبلغاً صحيحاً', 'error'); return; }
     const data = { date: $('#f-wdate').value || todayISO(), kind: curKind, amount, note: $('#f-wnote').value.trim() };
+    const before = existing ? { ...existing } : null;
     if (existing) Object.assign(existing, data);
-    await saveWallet(existing || data, !existing);
+    await saveWallet(existing || data, !existing, before);
     close(); toast(existing ? 'تم حفظ التعديل' : 'تمت الإضافة', 'success'); route();
   };
 }
@@ -813,8 +880,9 @@ function openMovementModal(kind, existing) {
       person: curType.startsWith('capital') ? curPerson : null,
       ...deltas
     };
-    if (existing) Object.assign(existing, data); 
-    await saveMovement(existing || data, !existing);
+    const before = existing ? { ...existing } : null;
+    if (existing) Object.assign(existing, data);
+    await saveMovement(existing || data, !existing, before);
     close(); toast(existing ? 'تم حفظ التعديل' : 'تمت الإضافة', 'success'); route();
   };
 }
@@ -836,25 +904,52 @@ async function exportXlsx() {
   try { await loadXlsx(); } catch (e) { toast('تعذر تحميل مكتبة Excel، حاول مرة أخرى', 'error'); return; }
   const wb = XLSX.utils.book_new();
   const b = balances();
+  const tm = t => t ? new Date(t).toLocaleString('en-GB') : '';
   const rows = [...state.movements].reverse().map(m => ({
-    'التاريخ': m.date, 'البيان': m.note || TYPES[m.type]?.label, 'النوع': TYPES[m.type]?.label,
-    'أحمد': m.dAhmed || 0, 'سامح': m.dSameh || 0, 'الإيجار': m.dRent || 0, 'الخاص': m.dPriv || 0,
-    'المبلغ': m.amount ?? '', 'المتحمل': m.bearer ? BEARER_LABEL[m.bearer] : '' }));
+    'التاريخ': m.date, 'النوع': TYPES[m.type]?.label, 'البيان': m.note || TYPES[m.type]?.label, 'الملاحظة': m.note || '',
+    'المبلغ': m.amount ?? '', 'أحمد': m.dAhmed || 0, 'سامح': m.dSameh || 0, 'الإيجار': m.dRent || 0, 'الخاص': m.dPriv || 0,
+    'المتحمل': m.bearer ? BEARER_LABEL[m.bearer] : '', 'الشخص': m.person || '',
+    'أنشأه': m.createdBy || '', 'وقت الإنشاء': tm(m.createdAt), 'آخر تعديل': tm(m.updatedAt), 'المعرّف': m.id }));
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'الحركات');
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet([
     { 'الطرف': 'أحمد', 'الرصيد': b.ahmed }, { 'الطرف': 'سامح', 'الرصيد': b.sameh },
     { 'الطرف': 'الإيجار', 'الرصيد': b.rent }, { 'الطرف': 'الخاص بسامح', 'الرصيد': b.priv },
     { 'الطرف': 'النقدية', 'الرصيد': b.cash }]), 'الأرصدة');
+  const sam = state.movements.filter(m => (m.dSameh || 0) !== 0);
+  let run = 0;
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sam.map(m => { run += m.dSameh || 0;
+    return { 'التاريخ': m.date, 'النوع': TYPES[m.type]?.label, 'البيان': m.note || '', 'المبلغ الكلي': m.amount ?? '', 'أثره على سامح': m.dSameh || 0, 'رصيد سامح التراكمي': run }; })), 'تفسير رصيد سامح');
+  if (isOwner()) {
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(state.wallet.map(w => ({
+      'التاريخ': w.date, 'الاتجاه': w.kind === 'in' ? 'داخل' : 'خارج', 'المبلغ': w.amount, 'الملاحظة': w.note || '', 'المعرّف': w.id }))), 'المحفظة');
+    try {
+      const au = await loadAudit(1000);
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(au.map(r => ({
+        'الوقت': tm(r.ts), 'بواسطة': r.by, 'العملية': r.action, 'الوصف': r.summary,
+        'قبل': r.before ? JSON.stringify(r.before) : '', 'بعد': r.after ? JSON.stringify(r.after) : '' }))), 'سجل التدقيق');
+    } catch (e) {}
+  }
   XLSX.writeFile(wb, `دفتر-الدخل-${todayISO()}.xlsx`);
   toast('تم تنزيل ملف Excel', 'success');
 }
-function backupJSON() {
-  const blob = new Blob([JSON.stringify({ movements: state.movements, wallet: state.wallet, partners: state.partners }, null, 2)], { type: 'application/json' });
+async function backupJSON(auto) {
+  let audit = [];
+  if (isOwner()) { try { audit = await loadAudit(1000); } catch (e) {} }
+  const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), movements: state.movements, wallet: state.wallet, partners: state.partners, audit }, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = `نسخة-احتياطية-دفتر-الدخل-${todayISO()}.json`;
+  a.download = `${auto ? 'نسخة-تلقائية' : 'نسخة-احتياطية'}-دفتر-الدخل-${todayISO()}.json`;
   a.click();
-  toast('تم تنزيل النسخة الاحتياطية', 'success');
+  localStorage.setItem('daftar_last_backup', String(Date.now()));
+  toast(auto ? 'تم تنزيل النسخة الأسبوعية التلقائية' : 'تم تنزيل النسخة الاحتياطية', 'success');
+}
+/* نسخة احتياطية أسبوعية: تنزل تلقائياً عند فتح الموقع لو عدّى 7 أيام على آخر نسخة (للمالك فقط) */
+function maybeAutoBackup() {
+  if (!isOwner() || !state.loaded || !state.movements.length) return;
+  if (localStorage.getItem('daftar_auto_backup') === 'off') return;
+  const last = Number(localStorage.getItem('daftar_last_backup') || 0);
+  if (!last) { localStorage.setItem('daftar_last_backup', String(Date.now())); return; }
+  if (Date.now() - last >= 7 * 864e5) backupJSON(true);
 }
 async function restoreJSON(e) {
   const file = e.target.files[0]; if (!file) return;
@@ -882,7 +977,8 @@ document.addEventListener('click', async e => {
     else if (act === 'wallet-in') openWalletModal('in');
     else if (act === 'wallet-out') openWalletModal('out');
     else if (act === 'export-xlsx') exportXlsx();
-    else if (act === 'backup-json') backupJSON();
+    else if (act === 'backup-json') backupJSON(false);
+    else if (act === 'toggle-autobackup') { localStorage.setItem('daftar_auto_backup', localStorage.getItem('daftar_auto_backup') === 'off' ? 'on' : 'off'); renderAdmin(); }
     else if (act === 'print') window.print();
     else if (act === 'seed') {
       if (confirm('زرع الأرصدة الافتتاحية وحركات نوفمبر في الدفتر؟')) {
@@ -905,7 +1001,7 @@ document.addEventListener('click', async e => {
   const delId = e.target.closest('[data-del]')?.dataset.del;
   if (delId) {
     const m = state.movements.find(x => x.id === delId);
-    if (m && confirm(`حذف: ${m.label || TYPES[m.type].label} بمبلغ ${fmt(m.amount)}؟`)) {
+    if (m && confirm(`حذف هذه الحركة نهائياً؟\n\n${m.label || TYPES[m.type].label}\nالمبلغ: ${fmt(m.amount)} جنيه\nالتاريخ: ${m.date}\n${m.note ? 'الملاحظة: ' + m.note + '\n' : ''}\nهتتسجل بياناتها كاملة في سجل التدقيق.`)) {
       await removeMovement(m); toast('تم الحذف', 'success'); route();
     }
     return;
@@ -915,7 +1011,7 @@ document.addEventListener('click', async e => {
   const wdelId = e.target.closest('[data-wdel]')?.dataset.wdel;
   if (wdelId) {
     const w = state.wallet.find(x => x.id === wdelId);
-    if (w && confirm(`حذف حركة المحفظة بمبلغ ${fmt(w.amount)}؟`)) {
+    if (w && confirm(`حذف حركة المحفظة نهائياً؟\n\n${w.kind === 'in' ? 'داخل' : 'خارج'} ${fmt(w.amount)} جنيه\nالتاريخ: ${w.date}\n${w.note ? 'الملاحظة: ' + w.note + '\n' : ''}\nهتتسجل بياناتها كاملة في سجل التدقيق.`)) {
       await removeWallet(w); toast('تم الحذف', 'success'); route();
     }
   }

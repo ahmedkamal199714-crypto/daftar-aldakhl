@@ -261,3 +261,5 @@ tbody tr:hover{background:#fafcfe}
   .page-head h1{font-size:17px}
   .login-card{padding:36px 22px}
 }
+
+.chg-box{margin-top:6px;font-size:12px}.chg-box summary{cursor:pointer;color:var(--navy);font-weight:600}.chg{padding:2px 0;color:var(--ink-2)}.chg i{font-style:normal;color:var(--ink-3);margin-left:6px}.chg s{color:var(--red);opacity:.8}.chg b{color:var(--green)}
